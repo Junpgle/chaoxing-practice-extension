@@ -73,6 +73,7 @@ const els = {
   extractPageBtn: document.querySelector("#extractPageBtn"),
   extractAppendBtn: document.querySelector("#extractAppendBtn"),
   exportDocBtn: document.querySelector("#exportDocBtn"),
+  exportQbankBtn: document.querySelector("#exportQbankBtn"),
   exportTopBtn: document.querySelector("#exportTopBtn"),
   exportAnalysisBtn: document.querySelector("#exportAnalysisBtn"),
   practiceTopBtn: document.querySelector("#practiceTopBtn"),
@@ -135,6 +136,7 @@ function bindEvents() {
   els.extractPageBtn.addEventListener("click", () => extractCurrentPageText(els.importText));
   els.extractAppendBtn.addEventListener("click", () => extractCurrentPageText(els.appendText));
   els.exportDocBtn.addEventListener("click", exportQuestionBankDocument);
+  els.exportQbankBtn.addEventListener("click", exportQbankJson);
   els.exportTopBtn.addEventListener("click", exportTopQuestionsDocument);
   els.exportAnalysisBtn.addEventListener("click", exportAnalysisDocument);
   els.practiceTopBtn.addEventListener("click", practiceTopQuestions);
@@ -329,6 +331,110 @@ async function waitForQuestionReady(startQuestion) {
 
 function sleep(ms) {
   return new Promise((resolve) => window.setTimeout(resolve, ms));
+}
+
+// Qbank custom upload accepts zero-based numeric answers for choices,
+// boolean answers for judgments, and full text answers for fill/essay items.
+function buildQbankExport(questions) {
+  const types = { single: "single", multiple: "multiple", judge: "judgment", blank: "fill", text: "big" };
+  const genericTags = new Set(["学习通导入", "整卷预览", "单选题", "多选题", "判断题", "填空题", "主观题", "简答题", "题目"]);
+  const clean = value => String(value ?? "").trim();
+  const stripLabel = value => clean(value).replace(/^[A-Ha-h][.、．)）]\s*/, "");
+  const truth = value => {
+    const v = stripLabel(value).toLowerCase();
+    if (/^(对|正确|√|true|t|是|yes)$/.test(v)) return true;
+    if (/^(错|错误|×|✕|false|f|否|no)$/.test(v)) return false;
+    return null;
+  };
+  const issues = [];
+  const courses = new Set(questions.map(q => clean(q.course)).filter(Boolean));
+  const exported = questions.map((q, index) => {
+    const no = q.sourceQuestionNo ?? index + 1;
+    const type = types[q.type];
+    const question = clean(q.question);
+    const options = Array.isArray(q.options) ? q.options.map(clean) : [];
+    const answers = Array.isArray(q.answer) ? q.answer.map(clean).filter(Boolean) : [];
+    const issue = message => issues.push({ no, message });
+    const findIndex = value => {
+      const exact = options.indexOf(value);
+      if (exact >= 0) return exact;
+      if (/^[A-Ha-h]$/.test(value)) {
+        const n = value.toUpperCase().charCodeAt(0) - 65;
+        if (n < options.length) return n;
+      }
+      const matches = options.map((opt, i) => stripLabel(opt) === value ? i : -1).filter(i => i >= 0);
+      return matches.length === 1 ? matches[0] : -1;
+    };
+    if (!type || !question) {
+      issue("不支持的题型或空题干");
+      return null;
+    }
+    let answer;
+    let targetOptions = [];
+    if (type === "judgment") {
+      const idx = answers.length === 1 ? findIndex(answers[0]) : -1;
+      answer = answers.length === 1 ? truth(idx >= 0 ? options[idx] : answers[0]) : null;
+      // Qbank defaults an unknown judgment to true, so never export unknown truth values.
+      if (answer === null) {
+        issue("判断题缺少可识别的对错答案");
+        return null;
+      }
+    } else if (type === "fill" || type === "big") {
+      if (!answers.length) {
+        issue("缺少参考答案");
+        return null;
+      }
+      // Qbank's fill parser understands numbered blanks. Preserve long answers as text.
+      answer = type === "fill" && answers.length > 1
+        ? answers.map((value, i) => "填空" + (i + 1) + "：" + value).join("；")
+        : answers.join("\n");
+      if (type === "fill") {
+        answer = answer.replace(/(^|\n)\s*[（(](\d+)[）)]\s*/g, (_, prefix, n) => prefix + "填空" + n + "：");
+      }
+    } else {
+      // Keep order; remove display letters so Qbank does not render A. A. ...
+      targetOptions = options.map(stripLabel);
+      if (!targetOptions.length || targetOptions.some(opt => !opt)) {
+        issue("选项缺失");
+        return null;
+      }
+      answer = [...new Set(answers.map(findIndex))].sort((a, b) => a - b);
+      if (!answer.length || answer.includes(-1) || (type === "single" && answer.length !== 1)) {
+        issue("正确答案缺失或无法匹配选项");
+        return null;
+      }
+    }
+    const tags = (q.tags || []).map(clean).filter(tag => tag && !genericTags.has(tag) && tag !== q.course);
+    const chapter = tags[0] || "全部题目";
+    const category = courses.size > 1 && q.course ? q.course + " / " + chapter : chapter;
+    return { type, question, options: targetOptions, answer, explanation: clean(q.analysis), category };
+  }).filter(Boolean);
+  return { questions: exported, issues };
+}
+
+function exportQbankJson() {
+  if (!state.questions.length) {
+    alert("题库还是空的，先保存或导入一些题目。");
+    return;
+  }
+  const { questions, issues } = buildQbankExport(state.questions);
+  if (issues.length) {
+    // Do not silently drop questions or cause Qbank to guess answers.
+    alert("暂无法完整导出 Qbank 题库：" + issues.length + " 道题需要补全。\n" +
+      issues.slice(0, 12).map(item => "第 " + item.no + " 题：" + item.message).join("\n") +
+      (issues.length > 12 ? "\n……" : "") + "\n请先补全题目或答案，再重新导出。");
+    return;
+  }
+  const blob = new Blob([JSON.stringify(questions, null, 2)], { type: "application/json;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = "Qbank_题库_" + formatDateForFile(new Date()) + ".json";
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  setCaptureStatus("已导出 Qbank 兼容 JSON：" + questions.length + " 道题。");
 }
 
 function exportQuestionBankDocument() {

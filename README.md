@@ -202,3 +202,10 @@ chaoxing-practice-extension/
 ## 许可证
 
 MIT License
+
+
+## 导出至 HFUT-QuestionBank（Qbank）
+
+在扩展的「管理题库」点击「导出 Qbank JSON」，下载文件后，进入 [HFUT-QuestionBank](https://github.com/Junpgle/HFUT-QuestionBank) 的自定义题库上传入口，填写课程名称并选择 JSON 文件，预览后上传即可。不要使用 Qbank 首页的进度备份导入入口。导出支持单选、多选、判断、填空和简答，正确答案自动转换成 Qbank 所需格式，保留题干、选项顺序、解析和章节标签（无章节则为全部题目）。存在无法转换或缺少答案的题目时会提示并阻止不完整导出；不会自动猜测答案。仅导出题库，不包含答题记录。Qbank 会在创建自定义题库时重新分配题目 ID。
+
+测试：`node --test tests/parser.test.cjs tests/qbank-export.test.cjs`。
