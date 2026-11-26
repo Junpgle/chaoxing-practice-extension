@@ -228,7 +228,7 @@ async function extractCurrentPageText(target) {
 async function saveCurrentQuestionFromPage() {
   try {
     const added = await collectCurrentQuestionWithRetry();
-    setCaptureStatus(added ? `已保存 ${added} 道题。` : "这道题已经在题库里了。");
+    setCaptureStatus(lastCaptureReport || `新增 ${added} 道题。`);
   } catch (error) {
     alert(`保存当前题失败：${error.message || "没有识别到当前题"}`);
   }
@@ -623,6 +623,8 @@ function buildAnalysisDocument(data) {
 </html>`;
 }
 
+let lastCaptureReport = "";
+
 async function collectCurrentQuestion() {
   const text = await readCurrentPageText();
   const parsed = normalizeQuestions(parseChaoxingText(text));
@@ -633,6 +635,12 @@ async function collectCurrentQuestion() {
   const before = state.questions.length;
   state.questions = mergeQuestions(state.questions, parsed);
   const added = state.questions.length - before;
+  const missingAnswers = parsed.filter(q => !q.answer.length);
+  const expected = Number(text.match(/题量\s*[:：]\s*(\d+)/)?.[1] || 0);
+  const headerCount = (text.match(/^\s*\d+[.、．]\s*[（(][^）)]+题[）)]/gm) || []).length;
+  const total = headerCount > 1 ? Math.max(expected, headerCount) : headerCount;
+  const gap = Math.max(0, total - parsed.length);
+  lastCaptureReport = `识别 ${parsed.length}${total ? `/${total}` : ""} 题，新增 ${added} 题，未新增 ${parsed.length - added} 题；答案缺失 ${missingAnswers.length} 题${missingAnswers.length ? `（题号 ${missingAnswers.map(q => q.sourceQuestionNo).join("、")}）` : ""}${gap ? `；警告：有 ${gap} 题未识别` : ""}。当前题库 ${state.questions.length} 题。`;
   if (!state.currentId && state.questions[0]) state.currentId = state.questions[0].id;
   state.checked = false;
   await persistAndRender();
@@ -856,7 +864,7 @@ function parsePlainText(text) {
     for (let i = 0; i < questionLines.length; i += 1) {
       const line = questionLines[i];
       const inlineOptionMatch = line.match(/^([A-Ha-h])[.、．)]\s*(.+)$/);
-      const splitOptionMatch = line.match(/^([A-Ha-h])$/);
+      const splitOptionMatch = line.match(/^([A-Ha-h])[.、．)）]?$/);
       if (inlineOptionMatch) {
         options.push(formatOption(inlineOptionMatch[1], inlineOptionMatch[2]));
       } else if (splitOptionMatch && questionLines[i + 1]) {
@@ -868,7 +876,7 @@ function parsePlainText(text) {
     }
 
     const rawAnswer = answerLine ? stripAnswerPrefix(answerLine) : "";
-    const answer = resolveAnswer(rawAnswer, options);
+    const answer = options.length ? resolveAnswer(rawAnswer, options) : (rawAnswer ? [rawAnswer] : []);
     const type = inferType(answer, options);
 
     return {
@@ -884,105 +892,93 @@ function parsePlainText(text) {
 }
 
 function parseChaoxingText(text) {
-  const lines = trimChaoxingVisibleText(text).split(/\n/).map((line) => line.trim()).filter(Boolean);
+  const lines = String(text).split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  const startPattern = /^(\d+)[.、．]\s*[（(](单选题|多选题|判断题|填空题|简答题|主观题)[）)]\s*(.*)$/;
+  const sectionPattern = /^[一二三四五六七八九十]+[.．、]\s*(单选题|多选题|判断题|填空题|简答题|主观题)(?:\s|[（(]|$)/;
+  const answerPattern = /^(?:答案|正确答案|参考答案|标准答案|本题答案|正确选项)\s*[:：]\s*(.*)$/;
+  const analysisPattern = /^(?:解析|答案解析|试题解析|说明)\s*[:：]\s*(.*)$/;
+  const optionPattern = /^([A-Ha-h])[.、．)）]\s*(.*)$/;
   const questions = [];
-
-  for (let i = 0; i < lines.length; i += 1) {
-    const start = lines[i].match(/^(\d+)\.\s*\((单选题|多选题|判断题|填空题|简答题|主观题)\)\s*(.*)$/);
-    if (!start) continue;
-
-    const questionNo = start[1];
-    const type = chaoxingType(start[2]);
-    const stems = [];
-    const options = [];
-    let rawAnswer = "";
-    let analysis = "";
-
-    if (start[3]) stems.push(start[3]);
-    i += 1;
-
-    while (i < lines.length && !isOptionLetter(lines[i]) && !isInlineOption(lines[i]) && !isQuestionBoundary(lines[i])) {
-      if (isAnswerLine(lines[i])) {
-        rawAnswer = stripAnswerPrefix(lines[i]);
-      } else if (isAnalysisLine(lines[i])) {
-        analysis = stripAnalysisPrefix(lines[i]);
-      } else if (!isChaoxingNoise(lines[i])) {
-        stems.push(lines[i].replace(/^\d+[.、．)]\s*/, ""));
-      }
-      i += 1;
-    }
-
-    while (i < lines.length && !isQuestionBoundary(lines[i])) {
-      if (isAnswerLine(lines[i])) {
-        rawAnswer = stripAnswerPrefix(lines[i]);
-        i += 1;
-        continue;
-      }
-
-      if (isAnalysisLine(lines[i])) {
-        analysis = stripAnalysisPrefix(lines[i]);
-        i += 1;
-        continue;
-      }
-
-      const inlineOption = lines[i].match(/^([A-Ha-h])[.、．)]\s*(.+)$/);
-      if (inlineOption) {
-        options.push(formatOption(inlineOption[1], inlineOption[2]));
-        i += 1;
-        continue;
-      }
-
-      if (isOptionLetter(lines[i]) && lines[i + 1] && !isQuestionBoundary(lines[i + 1])) {
-        options.push(formatOption(lines[i], lines[i + 1]));
-        i += 2;
-        continue;
-      }
-
-      i += 1;
-    }
-
-    if (type === "judge" && options.length === 0) {
-      options.push("A.对", "B.错");
-    }
-
-    const answer = resolveAnswer(rawAnswer, options);
-
-    if (stems.length && (options.length || isTextType(type))) {
+  let current = null;
+  const batchId = Date.now();
+  function finish() {
+    if (!current) return;
+    const { no, type, stems, choices, answers, explanations } = current;
+    const question = cleanQuestionText(stems.join("\n"));
+    const options = choices.filter(choice => choice.text.trim()).map(choice => formatOption(choice.letter, choice.text));
+    if (type === "judge" && !options.length) options.push("A.对", "B.错");
+    let rawAnswer = answers.join("\n").trim();
+    if (type === "blank" && answers.length === 1) rawAnswer = rawAnswer.replace(/^[（(]\s*1\s*[）)]\s*/, "");
+    const answer = isTextType(type) ? (rawAnswer ? [rawAnswer] : []) : resolveAnswer(rawAnswer, options);
+    if (question && (options.length || isTextType(type))) {
       questions.push({
-        id: `chaoxing_${Date.now()}_${questionNo}`,
-        type,
-        question: cleanQuestionText(stems.join("\n")),
-        options,
-        answer,
-        analysis,
+        id: `chaoxing_${batchId}_${no}_${questions.length}`,
+        sourceQuestionNo: Number(no),
+        type, question, options, answer,
+        analysis: explanations.join("\n"),
         tags: ["学习通导入", "整卷预览", typeLabel(type)]
       });
     }
-
-    if (i < lines.length && /^(\d+)\.\s*\((单选题|多选题|判断题|填空题|简答题|主观题)\)/.test(lines[i])) {
-      i -= 1;
+    current = null;
+  }
+  for (const line of lines) {
+    const start = line.match(startPattern);
+    if (start) {
+      finish();
+      current = { no: start[1], type: chaoxingType(start[2]), stems: start[3] ? [start[3]] : [], choices: [], answers: [], explanations: [], phase: "stem" };
+      continue;
+    }
+    if (sectionPattern.test(line) || /^(?:下一题|上一题|当前题目)/.test(line)) {
+      finish();
+      continue;
+    }
+    // Unsupported question headers must not be swallowed into a preceding question.
+    if (/^\d+[.、．]\s*[（(][^）)]+题[）)]/.test(line)) {
+      finish();
+      continue;
+    }
+    if (!current) continue;
+    const combined = line.match(/^我的答案\s*[:：].*?(正确答案|参考答案|标准答案|本题答案|正确选项)\s*[:：]\s*(.*)$/);
+    const answer = line.match(answerPattern);
+    const explanation = line.match(analysisPattern);
+    if (combined || answer) {
+      current.phase = "answer";
+      const value = combined ? combined[2] : answer[1];
+      if (value) current.answers.push(value);
+      continue;
+    }
+    if (explanation) {
+      current.phase = "analysis";
+      if (explanation[1]) current.explanations.push(explanation[1]);
+      continue;
+    }
+    if (/^我的答案\s*[:：]/.test(line) || /^(?:知识点|难易度|得分|分值|教师评语)\s*[:：]/.test(line) || /^AI讲解$/.test(line)) {
+      current.phase = "metadata";
+      continue;
+    }
+    if (isChaoxingNoise(line)) continue;
+    if (current.phase === "metadata") continue;
+    if (current.phase === "answer") {
+      current.answers.push(line);
+      continue;
+    }
+    if (current.phase === "analysis") {
+      current.explanations.push(line);
+      continue;
+    }
+    const option = !isTextType(current.type) && (line.match(optionPattern) || line.match(/^([A-Ha-h])$/));
+    if (option) {
+      current.phase = "options";
+      current.choices.push({ letter: option[1], text: option[2] || "" });
+    } else if (current.phase === "options") {
+      const choice = current.choices[current.choices.length - 1];
+      choice.text += (choice.text ? "\n" : "") + line;
+    } else {
+      current.stems.push(line);
     }
   }
-
+  finish();
   return questions;
-}
-
-function trimChaoxingVisibleText(text) {
-  const lines = text.split(/\n/).map((line) => line.trim()).filter(Boolean);
-  const questionStartPattern = /^(\d+)\.\s*\((单选题|多选题|判断题|填空题|简答题|主观题)\)/;
-  const startIndex = lines.findIndex((line) => questionStartPattern.test(line));
-  if (startIndex === -1) return text;
-
-  const questionCount = lines.filter((line) => questionStartPattern.test(line)).length;
-  if (questionCount > 1) {
-    return lines.slice(startIndex).join("\n");
-  }
-
-  const endIndex = lines.findIndex((line, index) => {
-    return index > startIndex && /^下一题$|^上一题$|^当前题目/.test(line);
-  });
-
-  return lines.slice(startIndex, endIndex === -1 ? undefined : endIndex).join("\n");
 }
 
 function chaoxingType(label) {
@@ -1103,12 +1099,14 @@ function normalizeQuestions(questions) {
     const metadata = state.metadata || DEFAULT_META;
     const options = Array.isArray(question.options) ? question.options.map(String) : [];
     const answerInput = Array.isArray(question.answer) ? question.answer.map(String) : [String(question.answer || "")].filter(Boolean);
-    const answer = answerInput.flatMap((item) => resolveAnswer(item, options));
-    const type = normalizeType(question.type) || inferType(answer, options);
+    const explicitType = normalizeType(question.type);
+    const answer = isTextType(explicitType) ? answerInput.map(item => item.trim()).filter(Boolean) : answerInput.flatMap((item) => resolveAnswer(item, options));
+    const type = explicitType || inferType(answer, options);
     const tags = Array.isArray(question.tags) ? question.tags.map(String) : [];
     const typeTag = typeLabel(type);
     return {
       id: question.id || `q_${Date.now()}_${index}`,
+      ...(Number.isInteger(question.sourceQuestionNo) ? { sourceQuestionNo: question.sourceQuestionNo } : {}),
       type,
       course: question.course || metadata.course,
       semester: question.semester || metadata.semester,
@@ -1124,18 +1122,38 @@ function normalizeQuestions(questions) {
 }
 
 function mergeQuestions(existing, incoming) {
-  const known = new Set(existing.map((question) => fingerprint(question)));
-  const uniqueIncoming = incoming.filter((question) => {
+  const merged = [...existing];
+  const sameAnswerSet = (a, b) => JSON.stringify([...a].sort()) === JSON.stringify([...b].sort());
+  for (const question of incoming) {
     const key = fingerprint(question);
-    if (known.has(key)) return false;
-    known.add(key);
-    return true;
-  });
-  return [...existing, ...uniqueIncoming];
+    let index = merged.findIndex(item => fingerprint(item) === key
+      && (!(item.answer || []).length || !question.answer.length || sameAnswerSet(item.answer, question.answer)));
+    // Older imports placed answer/metadata lines inside text-question stems.
+    // Repair only an unambiguous, unanswered legacy record; preserve its ID and progress.
+    if (index < 0 && isTextType(question.type) && question.answer.length) {
+      const candidates = merged.map((item, i) => ({ item, i })).filter(({ item }) =>
+        item.type === question.type && !(item.answer || []).length
+        && item.question.startsWith(question.question + "\n")
+        && /^(?:我的答案|正确答案|知识点|难易度)\s*[:：]/.test(item.question.slice(question.question.length + 1))
+        && (item.tags || []).includes("学习通导入"));
+      if (candidates.length === 1) index = candidates[0].i;
+    }
+    if (index < 0) {
+      merged.push(question);
+      continue;
+    }
+    const previous = merged[index];
+    if (!(previous.answer || []).length && question.answer.length) {
+      merged[index] = { ...previous, question: question.question, options: question.options,
+        answer: question.answer, sourceQuestionNo: question.sourceQuestionNo ?? previous.sourceQuestionNo,
+        analysis: question.analysis || previous.analysis };
+    }
+  }
+  return merged;
 }
 
 function fingerprint(question) {
-  return `${question.type}|${question.question}`.toLowerCase();
+  return JSON.stringify([question.type, question.question.trim().toLowerCase(), question.options || []]);
 }
 
 function render() {
@@ -1719,7 +1737,7 @@ function loadState() {
 }
 
 function saveState() {
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     chrome.storage.local.set({
       [STORE_KEY]: {
         questions: state.questions,
@@ -1730,6 +1748,10 @@ function saveState() {
         filter: state.filter,
         currentId: state.currentId
       }
-    }, resolve);
+    }, () => {
+      const error = chrome.runtime.lastError;
+      if (error) reject(new Error(error.message));
+      else resolve();
+    });
   });
 }
