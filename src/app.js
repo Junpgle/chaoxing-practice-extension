@@ -76,6 +76,8 @@ const els = {
   extractAppendBtn: document.querySelector("#extractAppendBtn"),
   exportDocBtn: document.querySelector("#exportDocBtn"),
   exportQbankBtn: document.querySelector("#exportQbankBtn"),
+  contributeQbankBtn: document.querySelector("#contributeQbankBtn"),
+  qbankContributionStatus: document.querySelector("#qbankContributionStatus"),
   exportTopBtn: document.querySelector("#exportTopBtn"),
   exportAnalysisBtn: document.querySelector("#exportAnalysisBtn"),
   practiceTopBtn: document.querySelector("#practiceTopBtn"),
@@ -148,6 +150,7 @@ function bindEvents() {
   els.extractAppendBtn.addEventListener("click", () => extractCurrentPageText(els.appendText));
   els.exportDocBtn.addEventListener("click", exportQuestionBankDocument);
   els.exportQbankBtn.addEventListener("click", exportQbankJson);
+  els.contributeQbankBtn.addEventListener("click", contributeToQbank);
   els.exportNativeBtn.addEventListener("click", exportNativeJson);
   els.deduplicateInput.addEventListener("change", async () => {
     state.deduplicate = els.deduplicateInput.checked;
@@ -438,6 +441,38 @@ function buildQbankExport(questions) {
     return { type, question, options: targetOptions, answer, explanation: clean(q.analysis), category };
   }).filter(Boolean);
   return { questions: exported, issues };
+}
+
+// 只传递兼容题库和课程说明，不传递本地练习记录或原试卷链接。
+function buildQbankContribution(records,metadata={}){
+ if(!Array.isArray(records)||!records.length)throw Error("题库还是空的，请先采集或导入题目。");
+ if(records.length>1500)throw Error("单次投稿最多 1500 题，请拆分题库。");
+ const {questions,issues}=buildQbankExport(records);
+ if(issues.length)throw Error("有 "+issues.length+" 道题需补全答案：\n"+issues.slice(0,12).map(x=>"第 "+x.no+" 题："+x.message).join("\n"));
+ const unique=key=>[...new Set(records.map(q=>String(q[key]??"").trim()).filter(Boolean))];
+ const courses=unique("course"),terms=unique("semester");
+ const name=courses.length===1?courses[0]:courses.length>1?"":String(metadata.course??"").trim();
+ const semester=terms.length?terms.join("、"):String(metadata.semester??"").trim();
+ const draft={version:1,name:name.slice(0,100),source:("学习通题库 · "+[name,semester].filter(Boolean).join(" · ")).slice(0,500),questions};
+ if(new TextEncoder().encode(JSON.stringify(draft)).length>750000)throw Error("投稿草稿超过 750 KB，请拆分题库。");
+ return draft;
+}
+
+async function contributeToQbank(){
+ const button=els.contributeQbankBtn,status=els.qbankContributionStatus;
+ if(button.disabled)return;
+ let draft;
+ try{draft=buildQbankContribution(state.questions,state.metadata);}catch(error){status.textContent=error.message;return;}
+ if(!confirm("将 "+draft.questions.length+" 道题传到 Qbank 投稿页作为本地临时草稿？\n不会自动提交或公开，需在网站登录、核对题目并确认分享授权。请勿传递无权公开或含个人信息的题库。"))return;
+ button.disabled=true;status.textContent="正在打开 Qbank 投稿页…";
+ try{
+  const granted=await chrome.permissions.request({origins:["https://qbank.junpgle.me/*"]});
+  if(!granted)throw Error("未授权站点访问，可继续使用 JSON 导出。");
+  const result=await chrome.runtime.sendMessage({type:"qbank-contribution",draft});
+  if(!result?.success)throw Error(result?.error||"未确认草稿交接");
+  status.textContent="草稿已交接，请在 Qbank 完成审核提交。";
+ }catch(error){status.textContent="未能交接："+error.message+"。可使用导出 Qbank JSON 作为备用。";}
+ finally{button.disabled=false;}
 }
 
 function exportNativeJson() {

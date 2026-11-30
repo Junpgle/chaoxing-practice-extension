@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const source = fs.readFileSync(path.join(__dirname, "../src/app.js"), "utf8");
 const api = new Function("document", source.replace("\ninit();", "\n") +
-  "\nreturn {buildQbankExport};")({querySelector:()=>null,querySelectorAll:()=>[]});
+  "\nreturn {buildQbankExport,buildQbankContribution};")({querySelector:()=>null,querySelectorAll:()=>[]});
 
 function regression(api,assert){
  const records=[
@@ -32,4 +32,18 @@ test("Qbank custom JSON export maps choice indexes, judgment values and text ans
 test("Qbank 兼容导出：知识点可作分类且不添加来源字段",()=>{
  const {questions,issues}=api.buildQbankExport([{type:"single",question:"测试",options:["A.甲","B.乙"],answer:["A.甲"],sourceQuestionNo:17,knowledgePoints:["主题"]}]);
  assert.equal(issues.length,0);assert.equal(questions[0].category,"主题");assert.equal(questions[0].sourceQuestionNo,undefined);
+});
+
+test("一键投稿只包含题库和课程说明，不传递本地记录",()=>{
+ const record={type:"judge",question:"测试",options:["A.对","B.错"],answer:["B.错"],course:"网络",semester:"2026秋",progress:{private:true},id:"local-id",source:"https://private.example"};
+ const draft=api.buildQbankContribution([record],{course:"其他",semester:"2025"});
+ assert.equal(draft.version,1);
+ assert.equal(draft.name,"网络");
+ assert.equal(draft.source,"学习通题库 · 网络 · 2026秋");
+ assert.deepEqual(draft.questions[0].answer,false);
+ assert.deepEqual(Object.keys(draft).sort(),["name","questions","source","version"]);
+ assert.equal(JSON.stringify(draft).includes("private"),false);
+ assert.throws(()=>api.buildQbankContribution([{...record,answer:[]}]),/补全/);
+ assert.throws(()=>api.buildQbankContribution([]),/空/);
+ assert.equal(api.buildQbankContribution([record,{...record,course:"算法"}]).name,"");
 });
