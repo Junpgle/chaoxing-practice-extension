@@ -28,3 +28,8 @@ function regression(api,assert){
 }
 
 test("Qbank custom JSON export maps choice indexes, judgment values and text answers",()=>regression(api,assert));
+
+test("Qbank 兼容导出：知识点可作分类且不添加来源字段",()=>{
+ const {questions,issues}=api.buildQbankExport([{type:"single",question:"测试",options:["A.甲","B.乙"],answer:["A.甲"],sourceQuestionNo:17,knowledgePoints:["主题"]}]);
+ assert.equal(issues.length,0);assert.equal(questions[0].category,"主题");assert.equal(questions[0].sourceQuestionNo,undefined);
+});

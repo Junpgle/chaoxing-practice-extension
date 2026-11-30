@@ -52,7 +52,9 @@ const state = {
   mode: "all",
   filter: null,
   currentId: null,
-  checked: false
+  checked: false,
+  deduplicate: true,
+  captureReport: null
 };
 
 const els = {
@@ -85,6 +87,11 @@ const els = {
   autoCollectBtn: document.querySelector("#autoCollectBtn"),
   stopAutoCollectBtn: document.querySelector("#stopAutoCollectBtn"),
   captureStatus: document.querySelector("#captureStatus"),
+  deduplicateInput: document.querySelector("#deduplicateInput"),
+  captureReportPanel: document.querySelector("#captureReportPanel"),
+  captureReportSummary: document.querySelector("#captureReportSummary"),
+  captureReportDetails: document.querySelector("#captureReportDetails"),
+  exportNativeBtn: document.querySelector("#exportNativeBtn"),
   modeButtons: [...document.querySelectorAll(".mode-button")],
   questionCounter: document.querySelector("#questionCounter"),
   questionType: document.querySelector("#questionType"),
@@ -122,6 +129,10 @@ async function init() {
   state.mode = saved.mode || "all";
   state.filter = saved.filter || null;
   state.currentId = saved.currentId || null;
+  state.deduplicate = saved.deduplicate !== false;
+  state.captureReport = saved.captureReport || null;
+  els.deduplicateInput.checked = state.deduplicate;
+  renderCaptureReport();
   els.courseInput.value = state.metadata.course;
   els.semesterInput.value = state.metadata.semester;
 
@@ -137,6 +148,12 @@ function bindEvents() {
   els.extractAppendBtn.addEventListener("click", () => extractCurrentPageText(els.appendText));
   els.exportDocBtn.addEventListener("click", exportQuestionBankDocument);
   els.exportQbankBtn.addEventListener("click", exportQbankJson);
+  els.exportNativeBtn.addEventListener("click", exportNativeJson);
+  els.deduplicateInput.addEventListener("change", async () => {
+    state.deduplicate = els.deduplicateInput.checked;
+    await saveState();
+    setCaptureStatus(state.deduplicate ? "已启用自动去重；不删除现有题目。" : "已关闭自动去重；重新采集原卷可补回重复题。");
+  });
   els.exportTopBtn.addEventListener("click", exportTopQuestionsDocument);
   els.exportAnalysisBtn.addEventListener("click", exportAnalysisDocument);
   els.practiceTopBtn.addEventListener("click", practiceTopQuestions);
@@ -147,6 +164,8 @@ function bindEvents() {
   els.autoCollectBtn.addEventListener("click", startAutoCollect);
   els.stopAutoCollectBtn.addEventListener("click", stopAutoCollect);
   els.loadSampleBtn.addEventListener("click", () => {
+    state.captureReport = null;
+    renderCaptureReport();
     state.questions = normalizeQuestions(sampleQuestions);
     state.currentId = state.questions[0]?.id || null;
     state.checked = false;
@@ -155,6 +174,8 @@ function bindEvents() {
   els.clearBankBtn.addEventListener("click", () => {
     if (!confirm("确定清空题库？学习记录和回忆题也会一起清空。")) return;
     state.questions = [];
+    state.captureReport = null;
+    renderCaptureReport();
     state.recalls = [];
     state.progress = {};
     state.currentId = null;
@@ -214,13 +235,14 @@ const autoCollect = {
 
 async function extractCurrentPageText(target) {
   try {
-    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    if (!tab?.id) throw new Error("no active tab");
-    const [result] = await chrome.scripting.executeScript({
-      target: { tabId: tab.id },
-      func: () => document.body?.innerText || ""
-    });
-    target.value = formatExtractedText(result?.result || "");
+    const {text,paperKey} = await readCurrentPage();
+    const info = {};
+    const parsed = normalizeQuestions(parseChaoxingText(text,info,paperKey));
+    target.value = parsed.length || info.headers || info.expected ? JSON.stringify({questions:parsed,captureInfo:info},null,2) : text.trim();
+    if(info.headers || info.expected) {
+      state.captureReport = makeCaptureReport(info,parsed,null,state.questions.length,state.deduplicate);
+      renderCaptureReport(); await saveState();
+    }
     if (!target.value) alert("当前页面没有读取到可见文本。");
   } catch {
     alert("读取当前页失败。可以直接复制题库文本后粘贴导入。");
@@ -270,7 +292,11 @@ async function startAutoCollect() {
       visited += 1;
       setCaptureStatus(`连续采集中：已处理 ${visited}/${limit} 题，新增 ${addedTotal} 题。`);
 
-      if (autoCollect.stopped) break;
+      if (autoCollect.stopped || i + 1 >= limit) break;
+      if (state.captureReport?.recognized > 1) {
+        setCaptureStatus(`整卷已采集：识别 ${state.captureReport.recognized} 题，新增 ${addedTotal} 题。`);
+        return;
+      }
       const currentQuestion = await getCurrentPageQuestionText();
       const moved = await clickNextQuestion();
       if (!moved) {
@@ -278,7 +304,7 @@ async function startAutoCollect() {
         return;
       }
 
-      await waitForQuestionReady(currentQuestion);
+      if (!(await waitForQuestionReady(currentQuestion))) throw Error("下一题尚未加载或题号未变化");
       await sleep(650);
     }
 
@@ -303,6 +329,7 @@ function setAutoCollectUi(running) {
   els.saveCurrentBtn.disabled = running;
   els.saveAndNextBtn.disabled = running;
   els.autoCountInput.disabled = running;
+  els.deduplicateInput.disabled = running;
   els.stopAutoCollectBtn.classList.toggle("is-hidden", !running);
 }
 
@@ -313,7 +340,8 @@ function clampNumber(value, min, max, fallback) {
 
 async function getCurrentPageQuestionText() {
   const text = await readCurrentPageText();
-  return normalizeQuestions(parseChaoxingText(text))[0]?.question || "";
+  const q = parseChaoxingText(text)[0];
+  return q ? JSON.stringify([q.sourceQuestionNo, fingerprint(q)]) : "";
 }
 
 async function waitForQuestionReady(startQuestion) {
@@ -326,7 +354,7 @@ async function waitForQuestionReady(startQuestion) {
   }
 
   const currentQuestion = await getCurrentPageQuestionText();
-  return Boolean(currentQuestion);
+  return Boolean(currentQuestion && currentQuestion !== startQuestion);
 }
 
 function sleep(ms) {
@@ -405,11 +433,24 @@ function buildQbankExport(questions) {
       }
     }
     const tags = (q.tags || []).map(clean).filter(tag => tag && !genericTags.has(tag) && tag !== q.course);
-    const chapter = tags[0] || "全部题目";
+    const chapter = tags[0] || clean((q.knowledgePoints || [])[0]) || "全部题目";
     const category = courses.size > 1 && q.course ? q.course + " / " + chapter : chapter;
     return { type, question, options: targetOptions, answer, explanation: clean(q.analysis), category };
   }).filter(Boolean);
   return { questions: exported, issues };
+}
+
+function exportNativeJson() {
+  if (!state.questions.length) { alert("题库还是空的。"); return; }
+  const blob = new Blob([JSON.stringify(state.questions,null,2)],{type:"application/json;charset=utf-8"});
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = "完整题库_"+formatDateForFile(new Date())+".json";
+  document.body.append(link);
+  link.click(); link.remove();
+  setTimeout(()=>URL.revokeObjectURL(url),1000);
+  setCaptureStatus("已导出完整题库（含原始题号及知识点）："+state.questions.length+" 道题。");
 }
 
 function exportQbankJson() {
@@ -538,6 +579,7 @@ function buildQuestionBankDocument(questions) {
       <section class="question">
         <h2>${index + 1}. ${escapeHtml(question.question)}</h2>
         <div class="tags">${tags}</div>
+        ${sourceNumberLabel(question) ? `<p><strong>原始题号：</strong>${escapeHtml(sourceNumberLabel(question))}</p>` : ""}
         <p><strong>课程：</strong>${escapeHtml(question.course || metadata.course)}；<strong>学期：</strong>${escapeHtml(question.semester || metadata.semester)}；<strong>来源：</strong>${escapeHtml(question.source || metadata.source)}</p>
         ${options}
         <p><strong>答案：</strong>${escapeHtml(answer)}</p>
@@ -731,26 +773,62 @@ function buildAnalysisDocument(data) {
 
 let lastCaptureReport = "";
 
-async function collectCurrentQuestion() {
-  const text = await readCurrentPageText();
-  const parsed = normalizeQuestions(parseChaoxingText(text));
-  if (!parsed.length) {
-    throw new Error("没有识别到当前题");
+function makeCaptureReport(info,parsed,merged,bankCount,deduplicate) {
+  const groups = new Map(), duplicatePairs = [];
+  for (const q of parsed) {
+    if (!q.answer.length) continue;
+    const key = JSON.stringify([q.course,q.semester,fingerprint(q),[...q.answer].sort()]);
+    if(groups.has(key)) duplicatePairs.push({no:q.sourceQuestionNo??null,sameAs:groups.get(key).sourceQuestionNo??null,question:q.question});
+    else groups.set(key,q);
   }
+  const expected = Math.max(info?.expected||0,info?.headers||0,parsed.length);
+  const failed = Array.isArray(info?.failed)?info.failed:[];
+  return {expected,recognized:parsed.length,missing:Math.max(0,expected-parsed.length),failed,
+    unseen:Math.max(0,expected-Math.max(info?.headers||0,parsed.length)),
+    duplicatePairs,answerIssues:buildQbankExport(parsed).issues,
+    added:merged?merged.added:null,existing:merged?merged.existing:null,
+    mergedDuplicates:merged?merged.duplicates:[],bankCount,deduplicate,preview:!merged};
+}
 
-  const before = state.questions.length;
-  state.questions = mergeQuestions(state.questions, parsed);
-  const added = state.questions.length - before;
-  const missingAnswers = parsed.filter(q => !q.answer.length);
-  const expected = Number(text.match(/题量\s*[:：]\s*(\d+)/)?.[1] || 0);
-  const headerCount = (text.match(/^\s*\d+[.、．]\s*[（(][^）)]+题[）)]/gm) || []).length;
-  const total = headerCount > 1 ? Math.max(expected, headerCount) : headerCount;
-  const gap = Math.max(0, total - parsed.length);
-  lastCaptureReport = `识别 ${parsed.length}${total ? `/${total}` : ""} 题，新增 ${added} 题，未新增 ${parsed.length - added} 题；答案缺失 ${missingAnswers.length} 题${missingAnswers.length ? `（题号 ${missingAnswers.map(q => q.sourceQuestionNo).join("、")}）` : ""}${gap ? `；警告：有 ${gap} 题未识别` : ""}。当前题库 ${state.questions.length} 题。`;
-  if (!state.currentId && state.questions[0]) state.currentId = state.questions[0].id;
-  state.checked = false;
+function captureReportSummary(r) {
+  return `原卷/本次 ${r.expected} 题 · 成功识别 ${r.recognized} 题 · 重复 ${r.duplicatePairs.length} 题 · 识别失败 ${r.missing} 题`+
+    (r.preview?"（预览，尚未保存）":`；新增 ${r.added} 题，已存在 ${r.existing} 题，重复合并 ${r.mergedDuplicates.length} 题。当前题库 ${r.bankCount} 题。`);
+}
+
+function renderCaptureReport() {
+  const r=state.captureReport;
+  els.captureReportPanel.classList.toggle("is-hidden",!r);
+  if(!r)return;
+  els.captureReportSummary.textContent=captureReportSummary(r);
+  const lines=[r.deduplicate?"自动去重：开启":"自动去重：关闭（保留不同原始题号的重复题）"];
+  for(const d of r.duplicatePairs)lines.push(`重复：第 ${d.no??"?"} 题与第 ${d.sameAs??"?"} 题相同 — ${d.question}`);
+  for(const d of r.mergedDuplicates)lines.push(`已合并：第 ${d.no??"?"} 题 → ${d.sameAs==null?"已有题目":"第 "+d.sameAs+" 题"}`);
+  for(const f of r.failed)lines.push(`未识别：第 ${f.no} 题（${f.reason}）`);
+  if(r.unseen)lines.push(`另有 ${r.unseen} 题未读取到题头，请检查原网页是否完整加载。`);
+  for(const a of r.answerIssues)lines.push(`答案/格式待补：第 ${a.no} 题（${a.message}）`);
+  if(r.missing)lines.unshift("警告：有题目未成功识别，请检查原卷。");
+  els.captureReportPanel.classList.toggle("has-gap",r.missing>0);
+  els.captureReportDetails.textContent=lines.join("\n");
+}
+
+function sourceNumberLabel(q) {
+  return [...new Set([q.sourceQuestionNo,...(q.sourceOccurrences||[]).map(o=>o.no)].filter(Number.isInteger))].join("、");
+}
+
+async function collectCurrentQuestion() {
+  const {text,paperKey}=await readCurrentPage();
+  const info={};
+  const parsed=normalizeQuestions(parseChaoxingText(text,info,paperKey));
+  const merged=mergeQuestionsDetailed(state.questions,parsed,state.deduplicate);
+  state.questions=merged.questions;
+  state.captureReport=makeCaptureReport(info,parsed,merged,state.questions.length,state.deduplicate);
+  lastCaptureReport=captureReportSummary(state.captureReport);
+  renderCaptureReport();
+  if(!state.currentId&&state.questions[0])state.currentId=state.questions[0].id;
+  state.checked=false;
   await persistAndRender();
-  return added;
+  if(!parsed.length)throw Error("没有识别到当前题");
+  return merged.added;
 }
 
 async function collectCurrentQuestionWithRetry() {
@@ -769,14 +847,38 @@ async function collectCurrentQuestionWithRetry() {
   throw lastError || new Error("等待题目加载超时");
 }
 
-async function readCurrentPageText() {
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (!tab?.id) throw new Error("no active tab");
-  const [result] = await chrome.scripting.executeScript({
-    target: { tabId: tab.id },
-    func: () => document.body?.innerText || ""
+// Stable local source identifiers; never store the original URL or session parameters.
+function stablePaperKey(value) {
+  let a=2166136261,b=2246822519;
+  for(const ch of String(value)){const n=ch.codePointAt(0);a=Math.imul(a^n,16777619);b=Math.imul(b^n,3266489917);}
+  return "paper-"+(a>>>0).toString(16).padStart(8,"0")+(b>>>0).toString(16).padStart(8,"0");
+}
+function pagePaperKey(url,text) {
+  // Only stable paper/course identifiers are included; ignore access/session parameters.
+  const match=String(url||"").match(/^(https?:\/\/[^?#]+)\?([^#]*)/i);
+  if(match){
+    const allowed=["courseid","classid","clazzid","examanswerid","examid","id","relationid"];
+    const values=new Map();
+    for(const field of match[2].split("&")){
+      const [key,value]=field.split("=");
+      if(allowed.includes(key.toLowerCase()) && /^\d+$/.test(value||""))values.set(key.toLowerCase(),value);
+    }
+    if(["examanswerid","examid","id","relationid"].some(k=>values.has(k)))return stablePaperKey(JSON.stringify([match[1],[...values].sort()]));
+  }
+  return stablePaperKey(String(text).trim().replace(/\s+/g," "));
+}
+async function readCurrentPage() {
+  const [tab]=await chrome.tabs.query({active:true,currentWindow:true});
+  if(!tab?.id)throw Error("no active tab");
+  const [result]=await chrome.scripting.executeScript({
+    target:{tabId:tab.id},
+    func:()=>document.body?.innerText||""
   });
-  return result?.result || "";
+  const text=result?.result||"";
+  return {text,paperKey:pagePaperKey(tab.url,text)};
+}
+async function readCurrentPageText() {
+  return (await readCurrentPage()).text;
 }
 
 async function clickNextQuestion() {
@@ -809,32 +911,35 @@ async function clickNextQuestion() {
   return Boolean(result?.result);
 }
 
-function formatExtractedText(rawText) {
-  const text = rawText.trim();
-  if (!text) return "";
-
-  const questions = normalizeQuestions(parseChaoxingText(text));
-  if (questions.length) {
-    return JSON.stringify(questions, null, 2);
+async function importQuestions(input,append) {
+  state.metadata=currentMetadata();
+  const info={};
+  let raw;
+  try {
+    const value=JSON.parse(input);
+    raw=Array.isArray(value)?value:Array.isArray(value?.questions)?value.questions:value?.question?[value]:[];
+    if(value?.captureInfo&&Number.isInteger(value.captureInfo.headers)&&Number.isInteger(value.captureInfo.expected)){
+      Object.assign(info,value.captureInfo);
+    }
+  } catch {
+    const page=parseChaoxingText(input,info);
+    raw=page.length||info.headers?page:parsePlainText(input);
   }
-
-  return text;
-}
-
-async function importQuestions(input, append) {
-  state.metadata = currentMetadata();
-  const parsed = normalizeQuestions(parseQuestions(input));
-  if (!parsed.length) {
+  const parsed=normalizeQuestions(raw||[]);
+  if(!parsed.length){
+    if(info.headers||info.expected){
+      state.captureReport=makeCaptureReport(info,parsed,null,state.questions.length,state.deduplicate);
+      renderCaptureReport();await saveState();
+    }
     alert("没有识别到题目。可以先试试示例，或按 README 里的格式整理一下。");
     return;
   }
-
-  const merged = append ? mergeQuestions(state.questions, parsed) : parsed;
-  state.questions = merged;
-  state.currentId = merged[0]?.id || null;
-  state.checked = false;
-  els.importText.value = "";
-  els.appendText.value = "";
+  const merged=mergeQuestionsDetailed(append?state.questions:[],parsed,state.deduplicate);
+  state.questions=merged.questions;
+  state.captureReport=makeCaptureReport(info,parsed,merged,state.questions.length,state.deduplicate);
+  renderCaptureReport();setCaptureStatus(captureReportSummary(state.captureReport));
+  state.currentId=state.questions[0]?.id||null;state.checked=false;
+  els.importText.value="";els.appendText.value="";
   await persistAndRender();
 }
 
@@ -997,7 +1102,7 @@ function parsePlainText(text) {
   }).filter((item) => item.question && (item.answer.length || item.options.length));
 }
 
-function parseChaoxingText(text) {
+function parseChaoxingText(text, info = {}, paperKey = pagePaperKey("",text)) {
   const lines = String(text).split(/\r?\n/).map(line => line.trim()).filter(Boolean);
   const startPattern = /^(\d+)[.、．]\s*[（(](单选题|多选题|判断题|填空题|简答题|主观题)[）)]\s*(.*)$/;
   const sectionPattern = /^[一二三四五六七八九十]+[.．、]\s*(单选题|多选题|判断题|填空题|简答题|主观题)(?:\s|[（(]|$)/;
@@ -1005,11 +1110,14 @@ function parseChaoxingText(text) {
   const analysisPattern = /^(?:解析|答案解析|试题解析|说明)\s*[:：]\s*(.*)$/;
   const optionPattern = /^([A-Ha-h])[.、．)）]\s*(.*)$/;
   const questions = [];
+  const headers = [], failed = [];
+  let hasSection = false;
   let current = null;
   const batchId = Date.now();
   function finish() {
     if (!current) return;
-    const { no, type, stems, choices, answers, explanations } = current;
+    const { no, type, stems, choices, answers, explanations, knowledge } = current;
+    const knowledgePoints = [...new Set(knowledge.map(v=>v.trim()).filter(Boolean))];
     const question = cleanQuestionText(stems.join("\n"));
     const options = choices.filter(choice => choice.text.trim()).map(choice => formatOption(choice.letter, choice.text));
     if (type === "judge" && !options.length) options.push("A.对", "B.错");
@@ -1019,11 +1127,14 @@ function parseChaoxingText(text) {
     if (question && (options.length || isTextType(type))) {
       questions.push({
         id: `chaoxing_${batchId}_${no}_${questions.length}`,
-        sourceQuestionNo: Number(no),
+        sourceQuestionNo: Number(no), sourcePaperKey: paperKey,
+        sourceOccurrences: [{paperKey,no:Number(no),knowledgePoints}], knowledgePoints,
         type, question, options, answer,
         analysis: explanations.join("\n"),
-        tags: ["学习通导入", "整卷预览", typeLabel(type)]
+        tags: ["学习通导入", "整卷预览", typeLabel(type),...knowledgePoints]
       });
+    } else {
+      failed.push({no:Number(no),reason:!question?"缺少题干":"缺少可识别选项"});
     }
     current = null;
   }
@@ -1031,18 +1142,18 @@ function parseChaoxingText(text) {
     const start = line.match(startPattern);
     if (start) {
       finish();
-      current = { no: start[1], type: chaoxingType(start[2]), stems: start[3] ? [start[3]] : [], choices: [], answers: [], explanations: [], phase: "stem" };
+      headers.push(Number(start[1]));
+      current = { no: start[1], type: chaoxingType(start[2]), stems: start[3] ? [start[3]] : [], choices: [], answers: [], explanations: [], knowledge: [], phase: "stem" };
       continue;
     }
-    if (sectionPattern.test(line) || /^(?:下一题|上一题|当前题目)/.test(line)) {
+    if (sectionPattern.test(line) || /^[一二三四五六七八九十]+[.．、]\s*[^（(]+题\s*[（(]共/.test(line) || /^(?:下一题|上一题|当前题目)/.test(line)) {
+      if (/^[一二三四五六七八九十]+[.．、]/.test(line)) hasSection = true;
       finish();
       continue;
     }
     // Unsupported question headers must not be swallowed into a preceding question.
-    if (/^\d+[.、．]\s*[（(][^）)]+题[）)]/.test(line)) {
-      finish();
-      continue;
-    }
+    const unsupported=line.match(/^(\d+)[.、．]\s*[（(]([^）)]+题)[）)]/);
+    if(unsupported){finish();headers.push(Number(unsupported[1]));failed.push({no:Number(unsupported[1]),reason:"暂不支持的题型："+unsupported[2]});continue;}
     if (!current) continue;
     const combined = line.match(/^我的答案\s*[:：].*?(正确答案|参考答案|标准答案|本题答案|正确选项)\s*[:：]\s*(.*)$/);
     const answer = line.match(answerPattern);
@@ -1058,12 +1169,15 @@ function parseChaoxingText(text) {
       if (explanation[1]) current.explanations.push(explanation[1]);
       continue;
     }
-    if (/^我的答案\s*[:：]/.test(line) || /^(?:知识点|难易度|得分|分值|教师评语)\s*[:：]/.test(line) || /^AI讲解$/.test(line)) {
+    const knowledge=line.match(/^知识点\s*[:：]\s*(.*)$/);
+    if(knowledge){current.phase="knowledge";if(knowledge[1])current.knowledge.push(knowledge[1]);continue;}
+    if (/^我的答案\s*[:：]/.test(line) || /^(?:难易度|得分|分值|教师评语)\s*[:：]/.test(line) || /^AI讲解$/.test(line)) {
       current.phase = "metadata";
       continue;
     }
     if (isChaoxingNoise(line)) continue;
     if (current.phase === "metadata") continue;
+    if(current.phase==="knowledge"){current.knowledge.push(line);continue;}
     if (current.phase === "answer") {
       current.answers.push(line);
       continue;
@@ -1084,6 +1198,10 @@ function parseChaoxingText(text) {
     }
   }
   finish();
+  const declared=Number(String(text).match(/题量\s*[:：]\s*(\d+)/)?.[1]||0);
+  info.headers=headers.length;
+  info.expected=hasSection||headers.length>1?Math.max(declared,headers.length):headers.length||declared;
+  info.failed=failed;
   return questions;
 }
 
@@ -1209,10 +1327,13 @@ function normalizeQuestions(questions) {
     const answer = isTextType(explicitType) ? answerInput.map(item => item.trim()).filter(Boolean) : answerInput.flatMap((item) => resolveAnswer(item, options));
     const type = explicitType || inferType(answer, options);
     const tags = Array.isArray(question.tags) ? question.tags.map(String) : [];
+    const knowledgePoints=[...new Set((Array.isArray(question.knowledgePoints)?question.knowledgePoints:[]).map(String).map(x=>x.trim()).filter(Boolean))];
     const typeTag = typeLabel(type);
     return {
       id: question.id || `q_${Date.now()}_${index}`,
       ...(Number.isInteger(question.sourceQuestionNo) ? { sourceQuestionNo: question.sourceQuestionNo } : {}),
+      ...(validPaperKey(question.sourcePaperKey)?{sourcePaperKey:question.sourcePaperKey}:{}),
+      sourceOccurrences:mergeOccurrences([],question.sourceOccurrences),knowledgePoints,
       type,
       course: question.course || metadata.course,
       semester: question.semester || metadata.semester,
@@ -1221,41 +1342,67 @@ function normalizeQuestions(questions) {
       options,
       answer,
       analysis: String(question.analysis || ""),
-      tags: [...new Set([typeTag, ...tags])],
+      tags: [...new Set([typeTag, ...tags,...knowledgePoints])],
       createdAt: question.createdAt || todayString()
     };
   }).filter((question) => question.question && (question.answer.length || question.options.length || isTextType(question.type)));
 }
 
-function mergeQuestions(existing, incoming) {
-  const merged = [...existing];
-  const sameAnswerSet = (a, b) => JSON.stringify([...a].sort()) === JSON.stringify([...b].sort());
-  for (const question of incoming) {
-    const key = fingerprint(question);
-    let index = merged.findIndex(item => fingerprint(item) === key
-      && (!(item.answer || []).length || !question.answer.length || sameAnswerSet(item.answer, question.answer)));
-    // Older imports placed answer/metadata lines inside text-question stems.
-    // Repair only an unambiguous, unanswered legacy record; preserve its ID and progress.
-    if (index < 0 && isTextType(question.type) && question.answer.length) {
-      const candidates = merged.map((item, i) => ({ item, i })).filter(({ item }) =>
-        item.type === question.type && !(item.answer || []).length
-        && item.question.startsWith(question.question + "\n")
-        && /^(?:我的答案|正确答案|知识点|难易度)\s*[:：]/.test(item.question.slice(question.question.length + 1))
-        && (item.tags || []).includes("学习通导入"));
-      if (candidates.length === 1) index = candidates[0].i;
-    }
-    if (index < 0) {
-      merged.push(question);
-      continue;
-    }
-    const previous = merged[index];
-    if (!(previous.answer || []).length && question.answer.length) {
-      merged[index] = { ...previous, question: question.question, options: question.options,
-        answer: question.answer, sourceQuestionNo: question.sourceQuestionNo ?? previous.sourceQuestionNo,
-        analysis: question.analysis || previous.analysis };
-    }
+function validPaperKey(k){return typeof k==="string"&&/^paper-[0-9a-f]{16}$/.test(k);}
+function mergeOccurrences(left,right) {
+  const map=new Map();
+  for(const row of [...(Array.isArray(left)?left:[]),...(Array.isArray(right)?right:[])]){
+    if(!row||!Number.isInteger(row.no)||row.no<1||!validPaperKey(row.paperKey))continue;
+    const key=row.paperKey+":"+row.no;
+    const knowledge=Array.isArray(row.knowledgePoints)?row.knowledgePoints.map(String).map(s=>s.trim()).filter(Boolean):[];
+    map.set(key,{paperKey:row.paperKey,no:row.no,knowledgePoints:[...new Set([...(map.get(key)?.knowledgePoints||[]),...knowledge])]});
   }
-  return merged;
+  return [...map.values()];
+}
+function mergeQuestions(existing,incoming,deduplicate=true){
+  return mergeQuestionsDetailed(existing,incoming,deduplicate).questions;
+}
+function mergeQuestionsDetailed(existing,incoming,deduplicate=true){
+  const merged=[...existing],ids=new Set(existing.map(q=>q.id)),duplicates=[];
+  let added=0,alreadyExisting=0;
+  const compatible=(a,b)=>!(a.answer||[]).length||!(b.answer||[]).length||JSON.stringify([...a.answer].sort())===JSON.stringify([...b.answer].sort());
+  const sameCourse=(a,b)=>a.course===b.course&&a.semester===b.semester;
+  const samePrimary=(a,b)=>Number.isInteger(a.sourceQuestionNo)&&a.sourceQuestionNo===b.sourceQuestionNo&&(!a.sourcePaperKey||!b.sourcePaperKey||a.sourcePaperKey===b.sourcePaperKey);
+  for(const question of incoming){
+    const key=fingerprint(question);
+    const matches=item=>sameCourse(item,question)&&fingerprint(item)===key&&compatible(item,question);
+    // A merged alias is NOT a retained primary occurrence. Turning deduplication
+    // off and recapturing therefore restores rows for distinct source numbers.
+    let index=merged.findIndex(item=>matches(item)&&(samePrimary(item,question)||(!Number.isInteger(question.sourceQuestionNo)&&item.id===question.id)));
+    let isDuplicate=false;
+    if(index<0&&deduplicate){index=merged.findIndex(matches);isDuplicate=index>=0;}
+    if(index<0&&isTextType(question.type)&&question.answer.length){
+      const candidates=merged.map((item,i)=>({item,i})).filter(({item})=>
+        sameCourse(item,question)&&item.type===question.type&&!(item.answer||[]).length&&
+        (deduplicate||samePrimary(item,question))&&item.question.startsWith(question.question+"\n")&&
+        /^(?:我的答案|正确答案|知识点|难易度)\s*[:：]/.test(item.question.slice(question.question.length+1))&&
+        (item.tags||[]).includes("学习通导入"));
+      if(candidates.length===1)index=candidates[0].i;
+    }
+    if(index<0){
+      let id=question.id||"q_"+Date.now();const root=id;
+      for(let i=1;ids.has(id);i++)id=root+"_"+i;
+      ids.add(id);merged.push({...question,id});added++;continue;
+    }
+    const previous=merged[index];
+    if(isDuplicate)duplicates.push({no:question.sourceQuestionNo??null,sameAs:previous.sourceQuestionNo??null,question:question.question});
+    else alreadyExisting++;
+    const sourceOccurrences=mergeOccurrences(previous.sourceOccurrences,question.sourceOccurrences);
+    const knowledgePoints=[...new Set([...(previous.knowledgePoints||[]),...(question.knowledgePoints||[]),...sourceOccurrences.flatMap(o=>o.knowledgePoints)])];
+    const repair=!(previous.answer||[]).length&&question.answer.length;
+    merged[index]={...previous,
+      ...(repair?{question:question.question,options:question.options,answer:question.answer}:{}),
+      sourceQuestionNo:previous.sourceQuestionNo??question.sourceQuestionNo,
+      sourcePaperKey:previous.sourcePaperKey||(samePrimary(previous,question)||!Number.isInteger(previous.sourceQuestionNo)?question.sourcePaperKey:undefined),
+      sourceOccurrences,knowledgePoints,tags:[...new Set([...(previous.tags||[]),...(question.tags||[]),...knowledgePoints])],
+      analysis:previous.analysis||question.analysis||""};
+  }
+  return {questions:merged,added,existing:alreadyExisting,duplicates};
 }
 
 function fingerprint(question) {
@@ -1686,7 +1833,7 @@ function renderQuestion(question, pool) {
   els.questionCounter.textContent = `${index} / ${pool.length}`;
   els.jumpInput.value = String(index);
   els.jumpInput.max = String(pool.length);
-  els.questionType.textContent = typeLabel(question.type);
+  els.questionType.textContent = typeLabel(question.type) + (sourceNumberLabel(question) ? " · 原题 " + sourceNumberLabel(question) : "");
   els.questionText.textContent = question.question;
   renderTags(question);
   els.favoriteBtn.textContent = progress.favorite ? "取消收藏" : "收藏";
@@ -1852,7 +1999,9 @@ function saveState() {
         progress: state.progress,
         mode: state.mode,
         filter: state.filter,
-        currentId: state.currentId
+        currentId: state.currentId,
+        deduplicate: state.deduplicate,
+        captureReport: state.captureReport
       }
     }, () => {
       const error = chrome.runtime.lastError;

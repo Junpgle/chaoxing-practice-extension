@@ -554,3 +554,12 @@ textarea {
 .is-hidden {
   display: none !important;
 }
+
+.dedup-field, .capture-report { grid-column:1 / -1; }
+.dedup-field { display:flex; align-items:center; gap:8px; color:var(--muted); font-size:13px; }
+.dedup-field input { accent-color:var(--accent); }
+.capture-report { border:1px solid var(--line); border-radius:8px; padding:9px 11px; background:var(--panel); color:var(--ink); font-size:12px; line-height:1.55; }
+.capture-report summary { cursor:pointer; font-weight:650; overflow-wrap:anywhere; }
+.capture-report.has-gap { border-color:var(--warn); background:var(--warn-soft); }
+.capture-report.has-gap summary { color:var(--warn); }
+.capture-report-details { white-space:pre-wrap; overflow-wrap:anywhere; max-height:210px; overflow:auto; margin-top:8px; color:var(--muted); }
