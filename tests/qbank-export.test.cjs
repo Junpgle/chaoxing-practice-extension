@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const source = fs.readFileSync(path.join(__dirname, "../src/app.js"), "utf8");
 const api = new Function("document", source.replace("\ninit();", "\n") +
-  "\nreturn {buildQbankExport,buildQbankContribution};")({querySelector:()=>null,querySelectorAll:()=>[]});
+  "\nreturn {buildQbankExport,buildQbankContribution,assertQbankPermissionDeclared,requestQbankPermission};")({querySelector:()=>null,querySelectorAll:()=>[]});
 
 function regression(api,assert){
  const records=[
@@ -46,4 +46,23 @@ test("一键投稿只包含题库和课程说明，不传递本地记录",()=>{
  assert.throws(()=>api.buildQbankContribution([{...record,answer:[]}]),/补全/);
  assert.throws(()=>api.buildQbankContribution([]),/空/);
  assert.equal(api.buildQbankContribution([record,{...record,course:"算法"}]).name,"");
+});
+
+
+test("投稿权限以实际 manifest 为准，旧清单提示重新加载而不是重复申请",async()=>{
+ const manifest=JSON.parse(fs.readFileSync(path.join(__dirname,"../manifest.json"),"utf8"));
+ let calls=[];
+ const extension={runtime:{getManifest:()=>manifest},permissions:{request:async p=>{calls.push(p);return true;}}};
+ await api.requestQbankPermission(extension);
+ assert.deepEqual(calls,[{origins:["https://qbank.junpgle.me/*"]}]);
+ extension.runtime.getManifest=()=>({...manifest,optional_host_permissions:[]});
+ await assert.rejects(api.requestQbankPermission(extension),/重新加载/);
+ assert.equal(calls.length,1);
+ extension.runtime.getManifest=()=>manifest;
+ extension.permissions.request=async()=>{throw Error("Only permissions specified in the manifest may be requested.");};
+ await assert.rejects(api.requestQbankPermission(extension),/重新加载/);
+ extension.permissions.request=async()=>false;
+ await assert.rejects(api.requestQbankPermission(extension),/未授权/);
+ extension.permissions.request=async()=>{throw Error("This function must be called during a user gesture");};
+ await assert.rejects(api.requestQbankPermission(extension),/重新点击/);
 });

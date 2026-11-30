@@ -458,16 +458,35 @@ function buildQbankContribution(records,metadata={}){
  return draft;
 }
 
+// 始终以浏览器实际加载的清单为准；更新本地文件不等于重新加载扩展。
+const QBANK_PERMISSION_ORIGIN = "https://qbank.junpgle.me/*";
+const QBANK_RELOAD_MESSAGE = "扩展权限清单尚未更新。请打开浏览器扩展程序管理页，找到 Study Practice Helper，点击重新加载（不要卸载），确认版本为 0.1.4 或更新版本，再重试投稿。";
+function assertQbankPermissionDeclared(manifest){
+ const declared=[...(manifest?.optional_host_permissions||[]),...(manifest?.host_permissions||[])];
+ if(!declared.includes(QBANK_PERMISSION_ORIGIN))throw Error(QBANK_RELOAD_MESSAGE);
+}
+async function requestQbankPermission(extension=chrome){
+ assertQbankPermissionDeclared(extension.runtime.getManifest());
+ // 必须从用户点击事件直接调用；请求之前不进行异步权限查询。
+ try{
+  const granted=await extension.permissions.request({origins:[QBANK_PERMISSION_ORIGIN]});
+  if(!granted)throw Error("未授权 Qbank 站点访问，请在浏览器权限提示中允许。");
+ }catch(error){
+  if(/only permissions specified in the manifest|not (?:specified|declared) in the manifest/i.test(error?.message||""))throw Error(QBANK_RELOAD_MESSAGE);
+  if(/user gesture/i.test(error?.message||""))throw Error("浏览器需要用户主动授权，请重新点击「贡献至 Qbank」并确认权限。");
+  throw error;
+ }
+}
+
 async function contributeToQbank(){
  const button=els.contributeQbankBtn,status=els.qbankContributionStatus;
  if(button.disabled)return;
  let draft;
- try{draft=buildQbankContribution(state.questions,state.metadata);}catch(error){status.textContent=error.message;return;}
+ try{assertQbankPermissionDeclared(chrome.runtime.getManifest());draft=buildQbankContribution(state.questions,state.metadata);}catch(error){status.textContent=error.message;return;}
  if(!confirm("将 "+draft.questions.length+" 道题传到 Qbank 投稿页作为本地临时草稿？\n不会自动提交或公开，需在网站登录、核对题目并确认分享授权。请勿传递无权公开或含个人信息的题库。"))return;
  button.disabled=true;status.textContent="正在打开 Qbank 投稿页…";
  try{
-  const granted=await chrome.permissions.request({origins:["https://qbank.junpgle.me/*"]});
-  if(!granted)throw Error("未授权站点访问，可继续使用 JSON 导出。");
+  await requestQbankPermission();
   const result=await chrome.runtime.sendMessage({type:"qbank-contribution",draft});
   if(!result?.success)throw Error(result?.error||"未确认草稿交接");
   status.textContent="草稿已交接，请在 Qbank 完成审核提交。";
